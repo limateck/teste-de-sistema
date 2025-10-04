@@ -1,0 +1,2077 @@
+<?php
+session_start();
+
+// Definir a página atual para o menu de navegação
+$paginaAtual = 'index'; 
+
+$arquivoProdutos = "produtos.txt";
+$arquivoVendas = "vendas.txt";
+$arquivoClientes = "clientes.txt"; // NOVO: Arquivo de Clientes
+
+// Lista de todos os arquivos de dados para o reset completo
+// Adicionado "clientes.txt"
+$arquivosDeDados = [
+    $arquivoProdutos, 
+    $arquivoVendas, 
+    $arquivoClientes, // NOVO
+    "financas.txt", 
+    "agenda.txt", 
+    "agendamentos.txt"
+];
+
+// LÊ OS PRODUTOS
+$produtos = file_exists($arquivoProdutos) ? unserialize(file_get_contents($arquivoProdutos)) : [];
+$lucroTotal = isset($produtos['__lucro__']) ? $produtos['__lucro__'] : 0;
+if(isset($produtos['__lucro__'])) unset($produtos['__lucro__']);
+
+// LÊ OS CLIENTES
+$clientes = file_exists($arquivoClientes) ? unserialize(file_get_contents($arquivoClientes)) : [];
+if (!is_array($clientes)) $clientes = [];
+
+// Salvar produtos
+function salvarProdutos($produtos, $arquivoProdutos, $lucroTotal){
+    $produtos['__lucro__'] = $lucroTotal;
+    // CORREÇÃO: ADICIONADO LOCK_EX para garantir a integridade da gravação atômica
+    file_put_contents($arquivoProdutos, serialize($produtos), LOCK_EX);
+}
+
+// --- NOVO: Funções de Cadastro de Clientes ---
+
+// Função para salvar clientes
+function salvarClientes($clientes, $arquivoClientes){
+    // Utiliza LOCK_EX para escrita atômica
+    file_put_contents($arquivoClientes, serialize($clientes), LOCK_EX);
+}
+
+/**
+ * Cadastra ou atualiza um cliente no arquivo.
+ * Usa a placa (normalizada) como chave única.
+ * NOVO: Adicionado $telefone
+ */
+function cadastrarOuAtualizarCliente($proprietario, $placa, $telefone, $arquivoClientes) {
+    // 1. LÊ OS CLIENTES EXISTENTES
+    global $clientes; // Usa a variável global de clientes
+    if (!is_array($clientes)) $clientes = [];
+    
+    // Normaliza a placa (remove hífens e torna maiúscula) para usar como chave única
+    $placaChave = strtoupper(str_replace(['-', ' '], '', trim($placa)));
+    
+    // Dados mínimos para o cliente
+    $novoCliente = [
+        'nome' => trim($proprietario),
+        'placa' => trim($placa),
+        // Limpa e salva apenas números para o WhatsApp
+        'telefone' => preg_replace('/[^0-9]/', '', trim($telefone)), 
+    ];
+    
+    // 2. CADASTRA/ATUALIZA (Se já existir, será sobrescrito/atualizado)
+    $clientes[$placaChave] = $novoCliente;
+    
+    // 3. SALVA
+    salvarClientes($clientes, $arquivoClientes);
+
+    // Retorna o objeto do cliente salvo
+    return $clientes[$placaChave];
+}
+// --- FIM: Funções de Cadastro de Clientes ---
+
+// --- NOVO FLUXO: Função para Finalizar Serviço, dar Baixa no Estoque e Registrar Vendas ---
+// Esta função DEVE ser chamada em 'clientes.php' quando o link de finalização for acionado.
+function finalizarServicoERegistrarVendas($draftId){
+    // Utiliza variáveis globais para acessar e modificar o estado do sistema
+    global $produtos, $lucroTotal, $arquivoProdutos, $arquivoVendas;
+
+    if (!isset($_SESSION['servicos_rascunho'][$draftId])) {
+        return "Erro: Serviço pendente (ID: $draftId) não encontrado.";
+    }
+
+    $servico = $_SESSION['servicos_rascunho'][$draftId];
+    $dataHora = date("Y-m-d H:i:s");
+    $mensagemSucessoItens = [];
+    $lucroTotalServico = 0;
+    
+    // 1. REGISTRO DOS PRODUTOS (DÁ BAIXA NO ESTOQUE e REGISTRA EM vendas.txt)
+    if (!empty($servico['produtos'])) {
+        foreach ($servico['produtos'] as $idProduto => $produtoDetalhe) {
+            $qtd = $produtoDetalhe['qtd_usada'];
+            
+            if (isset($produtos[$idProduto]) && $produtos[$idProduto]['estoque'] >= $qtd) { 
+                // 1a. DÁ BAIXA NO ESTOQUE
+                $produtos[$idProduto]['estoque'] -= $qtd;
+                
+                // 1b. CALCULA LUCRO E TOTAL 
+                $lucroProduto = ($produtoDetalhe['preco_venda'] - $produtoDetalhe['preco_compra']) * $qtd;
+                $totalProduto = $produtoDetalhe['preco_venda'] * $qtd; // Total de produtos SEM taxa
+                $lucroTotalServico += $lucroProduto;
+                
+                // 1c. REGISTRA NO HISTÓRICO DE VENDAS (vendas.txt)
+                // O total registrado na venda será o total do produto + a taxa repassada (que foi calculada no total_geral)
+                $linha = "$dataHora|".$produtoDetalhe['nome']."|$qtd|$lucroProduto|$totalProduto|$idProduto\n"; 
+                file_put_contents($arquivoVendas, $linha, FILE_APPEND | LOCK_EX);
+                $mensagemSucessoItens[] = "$qtd x ".$produtoDetalhe['nome'];
+            }
+        }
+    }
+    
+    // 2. REGISTRO DA MÃO DE OBRA (SERVIÇO)
+    $maoDeObra = $servico['mao_de_obra'];
+    $lucroMaoDeObra = $maoDeObra;
+    $totalMaoDeObra = $maoDeObra; // Total a ser registrado para a M.O. (Sem taxa)
+
+    // A taxa de cartão é um custo que deve ser subtraído do lucro total
+    $taxaCartao = $servico['taxa_cartao'] ?? 0;
+    
+    if ($taxaCartao > 0) {
+        $lucroTotalServico -= $taxaCartao; // Subtrai o custo da taxa do lucro total
+    }
+    
+    // Adiciona o lucro da Mão de Obra
+    $lucroTotalServico += $lucroMaoDeObra; 
+    
+    // O nome do serviço no histórico inclui a placa para melhor rastreamento
+    $nomeServicoCompleto = $servico['tipo_servico'] . " - M.O. (Placa: " . $servico['placa'] . ")";
+    // O valor total da mão de obra registrado (campos[4]) é o valor original (sem taxa)
+    $linhaServico = "$dataHora|".$nomeServicoCompleto."|1|$lucroMaoDeObra|$totalMaoDeObra|SERVICO\n"; 
+    file_put_contents($arquivoVendas, $linhaServico, FILE_APPEND | LOCK_EX);
+    $mensagemSucessoItens[] = "Mão de Obra (R$".number_format($totalMaoDeObra, 2, ',', '.').")";
+
+    // 3. ATUALIZA LUCRO TOTAL GERAL
+    $lucroTotal += $lucroTotalServico;
+
+    // 4. SALVA ESTOQUE E LUCRO ATUALIZADOS
+    salvarProdutos($produtos, $arquivoProdutos, $lucroTotal);
+
+    // 5. REMOVE O RASCUNHO e salva para nota
+    $placa = $servico['placa'];
+    unset($_SESSION['servicos_rascunho'][$draftId]);
+    $_SESSION['nota_servico'] = $servico; // Salva para uso na impressão da nota em clientes.php
+
+    $totalGeral = number_format($servico['total_geral'] ?? 0, 2, ',', '.'); // Total GERAL com taxa
+
+    return "✅ Serviço (Placa: $placa) finalizado com sucesso! Total: R$ $totalGeral. Estoque atualizado e vendas registradas: ".implode(', ', $mensagemSucessoItens);
+}
+// --- FIM NOVO FLUXO: Função para Finalizar Serviço, dar Baixa no Estoque e Registrar Vendas ---
+
+// Histórico de vendas - Lemos com as chaves (índices) para a remoção
+$vendas = file_exists($arquivoVendas) ? file($arquivoVendas, FILE_IGNORE_NEW_LINES) : [];
+
+// Variáveis para armazenar mensagens de feedback
+$mensagemSucesso = '';
+$mensagemErro = '';
+
+// Função auxiliar para tratar input de moedas (vírgula para ponto)
+function parseCurrencyInput($input){
+    // Remove pontos de milhar, substitui vírgula por ponto.
+    $input = str_replace('.', '', $input); 
+    $input = str_replace(',', '.', $input);
+    return floatval($input);
+}
+
+// --- Carregar Rascunhos de Serviço da Sessão (Múltiplos) ---
+$servicosRascunho = isset($_SESSION['servicos_rascunho']) ? $_SESSION['servicos_rascunho'] : [];
+// --- FIM Carregar Rascunhos de Serviço da Sessão ---
+
+// --- AÇÃO CRÍTICA: RESETAR SISTEMA COMPLETAMENTE ---
+if(isset($_POST['acao']) && $_POST['acao']=='resetar_sistema'){
+    
+    // 1. Limpar todos os arquivos de dados (exceto o arquivo de produtos, que precisa da estrutura inicial)
+    foreach($arquivosDeDados as $arquivo){
+        if (file_exists($arquivo)) {
+            // Limpa o conteúdo, mas mantém o arquivo
+            file_put_contents($arquivo, '', LOCK_EX);
+        }
+    }
+
+    // 2. Apagar Produtos e Zerar Lucro Total (Criando um arquivo de produtos com a estrutura inicial de lucro)
+    $produtosVazios = [];
+    $lucroTotal = 0;
+    salvarProdutos($produtosVazios, $arquivoProdutos, $lucroTotal);
+    
+    // 3. Limpar rascunhos de serviço
+    unset($_SESSION['servicos_rascunho']);
+
+    $_SESSION['mensagemSucesso'] = "⚠️ **RESET COMPLETO CONCLUÍDO!** Todos os dados do sistema (Estoque, Vendas, Lucro, Clientes, Finanças e Agendamentos) foram apagados e o sistema foi zerado.";
+    header("Location: index.php");
+    exit;
+}
+// --- FIM AÇÃO CRÍTICA: RESETAR SISTEMA COMPLETAMENTE ---
+
+
+// Processar Venda (ÚNICA FORMA DE VENDA) - Mantido para compatibilidade de clique na tabela
+if(isset($_POST['acao']) && $_POST['acao']=='vender'){
+    $id = $_POST['id'];
+    $qtd = intval($_POST['quantidade']);
+    
+    if($qtd > 0 && isset($produtos[$id]) && $produtos[$id]['estoque'] >= $qtd){
+        
+        $cliente = $_POST['cliente'];
+        $vendedor = $_POST['vendedor'];
+        $forma_pagamento = $_POST['forma_pagamento'];
+        $parcelas = intval($_POST['parcelas'] ?? 1); // Novo campo
+        $valor_pago = parseCurrencyInput($_POST['valor_pago_venda']);
+        
+        // 1. DÁ BAIXA NO ESTOQUE
+        $produtos[$id]['estoque'] -= $qtd;
+        
+        $lucroVenda = ($produtos[$id]['preco_venda'] - $produtos[$id]['preco_compra'])*$qtd;
+        $totalVendaBase = $produtos[$id]['preco_venda'] * $qtd; // Valor Original da Venda
+        
+        // O valor final COM TAXA e a taxa em si foram calculados pelo JS e passados por campos ocultos
+        $totalComTaxa = parseCurrencyInput($_POST['total_final_venda_display']); // Pegar o valor final calculado pelo JS
+        $taxaCartao = parseCurrencyInput($_POST['taxa_cartao_oculta'] ?? '0,00'); // Novo campo
+        
+        // O lucro deve ser subtraído da taxa real, pois ela é um custo para a empresa
+        $lucroVenda -= $taxaCartao; 
+        
+        $lucroTotal += $lucroVenda; // Lucro total (já descontado o custo da taxa)
+
+        // 2. REGISTRA NO HISTÓRICO DE VENDAS
+        // O campo total (campos[4]) é o valor base da venda (sem taxa), mas a nota usará o valor totalComTaxa para o cliente.
+        $linha = date("Y-m-d H:i:s")."|".$produtos[$id]['nome']."|".$qtd."|".$lucroVenda."|".$totalVendaBase."|".$id."\n"; 
+        file_put_contents($arquivoVendas, $linha, FILE_APPEND | LOCK_EX);
+
+        // 3. SALVA O ESTOQUE E O LUCRO ATUALIZADOS
+        salvarProdutos($produtos, $arquivoProdutos, $lucroTotal);
+
+        // O troco é calculado com base no valor PAGO e no total COM TAXA
+        $troco = $valor_pago - $totalComTaxa;
+        
+        // Salva dados da venda na sessão para a nota
+        $_SESSION['nota'] = [
+            'cliente' => $cliente,
+            'vendedor' => $vendedor,
+            'forma_pagamento' => $forma_pagamento,
+            'parcelas' => $parcelas, // NOVO: Parcelas
+            'taxa_cartao' => $taxaCartao, // NOVO: Taxa CUSTO
+            'valor_pago' => $valor_pago,
+            'troco' => $troco,
+            'itens' => [
+                [
+                    'id' => $id,
+                    'nome' => $produtos[$id]['nome'],
+                    'qtd' => $qtd,
+                    'preco' => $produtos[$id]['preco_venda'],
+                ]
+            ],
+            'total' => $totalComTaxa // Total com taxa
+        ];
+        
+        // Redireciona com parâmetro de sucesso para acionar o modal JS
+        $_SESSION['mensagemSucesso'] = "Venda de $qtd x ".$produtos[$id]['nome']." finalizada! Total: R$".number_format($totalComTaxa, 2, ',', '.').", Troco: R$".number_format($troco, 2, ',', '.');
+        header("Location: index.php?venda=sucesso");
+        exit;
+        
+    } else {
+        $nomeProduto = isset($produtos[$id]['nome']) ? $produtos[$id]['nome'] : "ID Não Encontrado";
+        $_SESSION['mensagemErro'] = "Erro na Venda do produto '$nomeProduto': Quantidade inválida ($qtd) ou estoque insuficiente.";
+        header("Location: index.php");
+        exit;
+    }
+}
+
+
+// --- NOVO FLUXO: Processar Salvar Serviço Temporário (Rascunho/Pendente) ---
+if(isset($_POST['acao']) && $_POST['acao']=='salvar_servico_temp'){
+    // Data do Serviço (mantida para registro)
+    $dataServico = date("Y-m-d H:i:s");
+
+    // Dados do Serviço
+    $tipoServico = $_POST['tipo_servico'];
+    $proprietario = $_POST['proprietario'];
+    $placa = $_POST['placa'];
+    $telefone = $_POST['telefone']; // NOVO CAMPO
+    $anoVeiculo = $_POST['ano_veiculo'];
+    $maoDeObra = parseCurrencyInput($_POST['mao_de_obra']);
+    $forma_pagamento = $_POST['forma_pagamento_servico'];
+    $parcelas = intval($_POST['servico_parcelas'] ?? 1); // NOVO CAMPO
+    
+    // Check if an existing draft ID was passed. If not, generate a new one.
+    $draftId = isset($_POST['draft_id']) && !empty($_POST['draft_id']) ? $_POST['draft_id'] : time(); 
+    
+    // Produtos (Formato: id] => quantidade)
+    $produtosServicoInput = isset($_POST['produtos_servico']) ? $_POST['produtos_servico'] : []; 
+
+    $produtosServicoDetalhes = [];
+    $totalVendaProdutos = 0;
+    
+    // Processar e validar os produtos para salvar 
+    foreach($produtosServicoInput as $id => $qtd){
+        $qtd = intval($qtd);
+        // O produto deve existir no estoque para ser salvo no rascunho.
+        if($qtd > 0 && isset($produtos[$id])){
+            $produto = $produtos[$id];
+            
+            // Calculo do subtotal para salvar no rascunho
+            $subtotal = $produto['preco_venda'] * $qtd;
+            $totalVendaProdutos += $subtotal;
+            
+            // Salva os detalhes do produto *no momento do rascunho*
+            $produtosServicoDetalhes[$id] = [
+                'id' => $id,
+                'nome' => $produto['nome'],
+                'preco_venda' => $produto['preco_venda'],
+                'preco_compra' => $produto['preco_compra'],
+                'estoque_disponivel' => $produto['estoque'], // Salva o estoque atual para referência
+                'qtd_usada' => $qtd,
+                'subtotal' => $subtotal
+            ];
+        }
+    }
+
+    // Cálculo do Total Geral (Base Sem Taxa)
+    $totalGeralSemTaxa = $totalVendaProdutos + $maoDeObra;
+
+    // A taxa de cartão e o total com taxa são passados via campo oculto do JS
+    $taxaCartao = parseCurrencyInput($_POST['servico_taxa_cartao_oculta'] ?? '0,00'); 
+    $totalGeralComTaxa = parseCurrencyInput($_POST['servico_total_geral_com_taxa_display'] ?? $totalGeralSemTaxa);
+
+    // --- NOVO: Cadastra/Atualiza o cliente automaticamente
+    // Usamos $proprietario, $placa e $telefone obtidos dos inputs
+    $clienteSalvo = cadastrarOuAtualizarCliente($proprietario, $placa, $telefone, $arquivoClientes); 
+    
+    // Salvar no Rascunho da Sessão (MÚLTIPLOS ITENS)
+    $_SESSION['servicos_rascunho'][$draftId] = [
+        'id' => $draftId, // ID do rascunho
+        'data' => $dataServico,
+        'tipo_servico' => $tipoServico,
+        'proprietario' => $proprietario,
+        'placa' => $placa,
+        'telefone' => $clienteSalvo['telefone'], // NOVO: Salva o telefone LIMPO
+        'ano_veiculo' => $anoVeiculo,
+        'mao_de_obra' => $maoDeObra,
+        'forma_pagamento' => $forma_pagamento,
+        'parcelas' => $parcelas, // NOVO: Salva as parcelas
+        'taxa_cartao' => $taxaCartao, // NOVO: Salva a taxa CUSTO
+        'produtos' => $produtosServicoDetalhes,
+        'total_produtos' => $totalVendaProdutos,
+        'total_sem_taxa' => $totalGeralSemTaxa, 
+        'total_geral' => $totalGeralComTaxa, // Total Final (com taxa)
+    ];
+
+    $acao_msg = (isset($_POST['draft_id']) && !empty($_POST['draft_id'])) ? "atualizado" : "salvo";
+    
+    $_SESSION['mensagemSucesso'] = "✅ Serviço em Andamento (Placa: $placa) $acao_msg com sucesso! O cliente **$proprietario** foi cadastrado/atualizado e o serviço está na lista de 'Serviços Pendentes'.";
+    header("Location: index.php");
+    exit;
+}
+// --- FIM NOVO FLUXO: Processar Salvar Serviço Temporário (Rascunho/Pendente) ---
+
+// ... (Restante do código PHP de Ações)
+
+// Reposição
+if(isset($_POST['acao']) && $_POST['acao']=='repor'){
+    $id = $_POST['id'];
+    $qtd = intval($_POST['quantidade']);
+    if(isset($produtos[$id])){
+        $produtos[$id]['estoque'] += $qtd;
+        salvarProdutos($produtos, $arquivoProdutos, $lucroTotal);
+        $_SESSION['mensagemSucesso'] = "Estoque do produto ".$produtos[$id]['nome']." reposto em +$qtd unidades.";
+    } else {
+        $_SESSION['mensagemErro'] = "Erro: Produto não encontrado para reposição.";
+    }
+    header("Location: index.php");
+    exit;
+}
+
+// Exclusão
+if(isset($_POST['acao']) && $_POST['acao']=='excluir'){
+    $id = $_POST['id'];
+    if(isset($produtos[$id])){
+        $nomeProduto = $produtos[$id]['nome'];
+        unset($produtos[$id]);
+        salvarProdutos($produtos, $arquivoProdutos, $lucroTotal);
+        $_SESSION['mensagemSucesso'] = "Produto '$nomeProduto' excluído com sucesso.";
+    } else {
+        $_SESSION['mensagemErro'] = "Erro: Produto não encontrado para exclusão.";
+    }
+    header("Location: index.php");
+    exit;
+}
+
+// Edição
+if(isset($_POST['acao']) && $_POST['acao']=='editar'){
+    $id = $_POST['id'];
+    if(isset($produtos[$id])){
+        $produtos[$id]['nome'] = $_POST['nome'];
+        $produtos[$id]['preco_compra'] = parseCurrencyInput($_POST['preco_compra']);
+        $produtos[$id]['preco_venda'] = parseCurrencyInput($_POST['preco_venda']);
+        $produtos[$id]['estoque'] = intval($_POST['estoque']);
+        salvarProdutos($produtos, $arquivoProdutos, $lucroTotal);
+        $_SESSION['mensagemSucesso'] = "Produto ".$produtos[$id]['nome']." editado com sucesso.";
+    } else {
+        $_SESSION['mensagemErro'] = "Erro: Produto não encontrado para edição.";
+    }
+    header("Location: index.php");
+    exit;
+}
+
+// Adicionar produto
+if(isset($_POST['acao']) && $_POST['acao']=='adicionar'){
+    // Gera um novo ID baseado no tamanho atual, garantindo que não seja igual ao ID do lucro
+    $idContagem = count($produtos);
+    while (isset($produtos[str_pad($idContagem + 1, 3, '0', STR_PAD_LEFT)])) {
+        $idContagem++;
+    }
+    $id = str_pad($idContagem + 1, 3, '0', STR_PAD_LEFT);
+
+    $produtos[$id] = [
+        'id'=>$id,
+        'nome'=>$_POST['nome'],
+        'preco_compra'=>parseCurrencyInput($_POST['preco_compra']),
+        'preco_venda'=>parseCurrencyInput($_POST['preco_venda']),
+        'estoque'=>intval($_POST['estoque'])
+    ];
+    salvarProdutos($produtos, $arquivoProdutos, $lucroTotal);
+    $_SESSION['mensagemSucesso'] = "Produto '".$produtos[$id]['nome']."' adicionado com sucesso com o ID $id.";
+    header("Location: index.php");
+    exit;
+}
+
+// Limpar histórico
+if(isset($_POST['acao']) && $_POST['acao']=='limpar_historico'){
+    // CORREÇÃO: ADICIONADO LOCK_EX para garantir integridade.
+    file_put_contents($arquivoVendas, '', LOCK_EX);
+    $lucroTotal = 0;
+    salvarProdutos($produtos, $arquivoProdutos, $lucroTotal);
+    $_SESSION['mensagemSucesso'] = "Histórico de vendas e lucro total zerados com sucesso.";
+    header("Location: index.php");
+    exit;
+}
+
+// Remover venda individual (AGORA COM DEVOLUÇÃO AO ESTOQUE)
+if(isset($_POST['acao']) && $_POST['acao']=='remover_venda'){
+    $indice = intval($_POST['indice']);
+    if(isset($vendas[$indice])){
+        // Campos da venda a ser removida: data|nome|qtd|lucro|total|id_produto
+        $campos = explode("|", $vendas[$indice]);
+        $numCampos = count($campos);
+
+        // Verifica se tem pelo menos 5 campos (data, nome, qtd, lucro, total)
+        if($numCampos >= 5){ 
+            $lucroRemovido = floatval($campos[3]);
+            $qtdVendida = intval($campos[2]);
+            $nomeProduto = $campos[1];
+            $idProduto = ($numCampos >= 6) ? $campos[5] : null;
+
+            // 1. DEVOLVE AO ESTOQUE se for um produto (não um Serviço)
+            if($idProduto !== 'SERVICO' && isset($produtos[$idProduto])){
+                $produtos[$idProduto]['estoque'] += $qtdVendida;
+                $acao_retorno = " $qtdVendida unidade(s) retornou ao estoque (ID: $idProduto).";
+            } else {
+                 $acao_retorno = " (Serviço não retorna estoque).";
+            }
+            
+            // 2. Recalcular o lucro total
+            $lucroTotal -= $lucroRemovido; // O campo [3] sempre tem o lucro total da transação
+
+            // 3. Remover a linha do array de vendas
+            unset($vendas[$indice]);
+            
+            // 4. Reescrever o arquivo de vendas (juntando o array de volta)
+            // CORREÇÃO: ADICIONADO LOCK_EX para garantir integridade.
+            file_put_contents($arquivoVendas, implode("\n", array_values($vendas)), LOCK_EX);
+            
+            // 5. Salvar o novo lucro total e o ESTOQUE atualizado
+            salvarProdutos($produtos, $arquivoProdutos, $lucroTotal);
+            $_SESSION['mensagemSucesso'] = "Transação '$nomeProduto' removida do histórico." . $acao_retorno . " Lucro ajustado.";
+        } else {
+             // Caso a linha seja muito antiga/inválida
+             $_SESSION['mensagemErro'] = "Erro: Estrutura de venda inválida. Removendo do histórico. Lucro ajustado.";
+             // Remove a venda antiga mesmo assim
+             unset($vendas[$indice]);
+             // CORREÇÃO: ADICIONADO LOCK_EX para garantir integridade.
+             file_put_contents($arquivoVendas, implode("\n", array_values($vendas)), LOCK_EX);
+        }
+    } else {
+        $_SESSION['mensagemErro'] = "Erro: Venda não encontrada para remoção.";
+    }
+    header("Location: index.php");
+    exit;
+}
+
+// --- Tratamento de Mensagens de Sessão ---
+if (isset($_SESSION['mensagemSucesso'])) {
+    $mensagemSucesso = $_SESSION['mensagemSucesso'];
+    unset($_SESSION['mensagemSucesso']);
+}
+if (isset($_SESSION['mensagemErro'])) {
+    $mensagemErro = $_SESSION['mensagemErro'];
+    unset($_SESSION['mensagemErro']);
+}
+
+// Recarrega o histórico de vendas após qualquer ação (para garantir que a exibição esteja correta)
+$vendas = file_exists($arquivoVendas) ? file($arquivoVendas, FILE_IGNORE_NEW_LINES) : [];
+
+
+// Calcular total arrecadado
+$totalArrecadado = 0;
+foreach($vendas as $v){
+    // Verifica se tem pelo menos 5 campos (data, nome, qtd, lucro, total)
+    $campos = explode("|",$v);
+    if(count($campos)>=5){ 
+        // O valor campo[4] é o valor base da venda (sem taxa)
+        $totalArrecadado += floatval($campos[4]);
+    }
+}
+?>
+<!DOCTYPE html>
+<html lang="pt-br">
+
+<head>
+    <meta charset="UTF-8">
+    <title>JZ Auto Elétrica - Estoque</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.2/css/all.min.css"
+        integrity="sha512-z3gLpd7yknf1YoNbCzqRKc4qyor8gaKU1qmn+CShxbuBusANI9QpRohGBreCFkKxLhei6S9CQXFEbbKuqLg0DA=="
+        crossorigin="anonymous" referrerpolicy="no-referrer" />
+    <link rel="stylesheet" href="estilo.css">
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js"></script>
+    <style>
+    /* Estilo da logo pequena na barra de navegação (40px) */
+    .logo-img {
+        height: 40px;
+        margin-right: 10px;
+    }
+
+    /* Estilo da logo grande e fixa no fundo (Efeito Parallax) */
+    #main-background-logo {
+        position: fixed;
+        top: 65px;
+        left: 0;
+        width: 100%;
+        height: 90vh;
+        z-index: -1;
+        background-image: url('logo.png');
+        background-repeat: no-repeat;
+        background-position: center center;
+        background-size: contain;
+        background-attachment: fixed;
+        opacity: 0.1;
+    }
+
+    .card-body {
+        overflow-x: auto;
+    }
+
+    .scrollable-table {
+        /* NOVO: Limita a altura da tabela de produtos */
+        max-height: 300px;
+        overflow-y: auto;
+    }
+
+    /* Classe para deixar a linha da tabela clicável visualmente */
+    .clickable-row-venda {
+        cursor: pointer;
+        /* Altera o ponteiro do mouse */
+    }
+
+    .clickable-row-venda:hover {
+        background-color: #3f454d !important;
+        /* Um tone mais claro que o dark/secondary para indicar interação */
+    }
+
+    /* Customização para Floating Labels em temas escuros */
+    .form-floating>.form-control,
+    .form-floating>.form-select {
+        background-color: #343a40;
+        /* Cor de fundo mais clara que o fundo da página, mas escura */
+        color: #f8f9fa;
+    }
+
+    .form-floating>label {
+        color: #adb5bd;
+        /* Texto da label em cinza claro */
+    }
+
+    /* Estilo para a tabela de produtos dentro do modal de serviço */
+    #produtos-servico-list .table-responsive {
+        max-height: 200px;
+        overflow-y: auto;
+    }
+
+    /* Estilo para o Card de Lucro Clicável */
+    .clickable-card {
+        cursor: pointer;
+        transition: transform 0.2s, box-shadow 0.2s;
+    }
+
+    .clickable-card:hover {
+        transform: translateY(-5px);
+        /* Efeito sutil de levantar */
+        box-shadow: 0 10px 20px rgba(0, 0, 0, 0.5) !important;
+    }
+    </style>
+</head>
+
+<body class="bg-dark text-light p-3">
+    <nav class="navbar navbar-expand-lg navbar-dark bg-dark border-bottom border-secondary mb-4">
+        <div class="container">
+            <a class="navbar-brand" href="index.php">
+                <img src="logo.png" alt="Logo JZ Auto Elétrica" class="logo-img"> JZ Auto Elétrica
+            </a>
+            <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarNav"
+                aria-controls="navbarNav" aria-expanded="false" aria-label="Toggle navigation">
+                <span class="navbar-toggler-icon"></span>
+            </button>
+            <div class="collapse navbar-collapse" id="navbarNav">
+                <ul class="navbar-nav">
+                    <li class="nav-item">
+                        <a class="nav-link <?= ($paginaAtual == 'index' ? 'active' : '') ?>" href="index.php"><i
+                                class="fa-solid fa-warehouse me-1"></i> Estoque/Vendas</a>
+                    </li>
+                    <li class="nav-item">
+                        <a class="nav-link <?= ($paginaAtual == 'clientes' ? 'active' : '') ?>" href="clientes.php"><i
+                                class="fa-solid fa-users me-1"></i> Clientes</a>
+                    </li>
+                    <li class="nav-item">
+                        <a class="nav-link <?= ($paginaAtual == 'financas' ? 'active' : '') ?>" href="financas.php"><i
+                                class="fa-solid fa-hand-holding-dollar me-1"></i> Finanças (a Receber)</a>
+                    </li>
+                    <li class="nav-item">
+                        <a class="nav-link <?= ($paginaAtual == 'agenda' ? 'active' : '') ?>" href="agenda.php"><i
+                                class="fa-solid fa-calendar-alt me-1"></i> Agenda</a>
+                    </li>
+                    <li class="nav-item">
+                        <a class="nav-link <?= ($paginaAtual == 'agendamentos' ? 'active' : '') ?>"
+                            href="agendamentos.php"><i class="fa-solid fa-clipboard-list me-1"></i> Agendamentos</a>
+                    </li>
+                    <li class="nav-item">
+                        <a class="nav-link <?= ($paginaAtual == 'informacoes_tecnicas' ? 'active' : '') ?>"
+                            href="informacoes_tecnicas.php"><i class="fa-solid fa-wrench me-1"></i> Informações
+                            Técnicas</a>
+                    </li>
+                </ul>
+            </div>
+        </div>
+    </nav>
+
+    <div id="main-background-logo"></div>
+
+    <div class="container">
+        <h2 class="mb-3"><i class="fa-solid fa-truck-ramp-box me-2"></i> JZ Auto Elétrica - Controle de Estoque e Vendas
+        </h2>
+
+        <?php if ($mensagemSucesso): ?>
+        <div class="alert alert-success alert-dismissible fade show" role="alert">
+            <i class="fa-solid fa-check-circle me-1"></i> <?= htmlspecialchars($mensagemSucesso) ?>
+            <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+        </div>
+        <?php endif; ?>
+        <?php if ($mensagemErro): ?>
+        <div class="alert alert-danger alert-dismissible fade show" role="alert">
+            <i class="fa-solid fa-circle-exclamation me-1"></i> <?= htmlspecialchars($mensagemErro) ?>
+            <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+        </div>
+        <?php endif; ?>
+
+        <button type="button" class="btn btn-info btn-lg mb-4 w-100" data-bs-toggle="modal"
+            data-bs-target="#modalRegistrarServico" id="btn-novo-servico">
+            <i class="fa-solid fa-car-side me-1"></i> Registrar Novo Serviço (Mão de Obra + Peças)
+        </button>
+
+        <div class="card bg-secondary text-light p-4 mb-4 border-0 shadow-lg">
+            <h4 class="mb-3 text-info"><i class="fa-solid fa-bars-progress me-2"></i> Serviços Pendentes</h4>
+            <?php if (empty($servicosRascunho)): ?>
+            <div class="alert alert-warning mb-0" role="alert">
+                <i class="fa-solid fa-info-circle me-1"></i> Nenhum serviço pendente em andamento.
+            </div>
+            <?php else: ?>
+            <div class="list-group">
+                <?php foreach ($servicosRascunho as $draftId => $servico): 
+                    $placa = htmlspecialchars($servico['placa'] ?? 'N/A');
+                    $proprietario = htmlspecialchars($servico['proprietario'] ?? 'Proprietário Desconhecido');
+                    $tipo = htmlspecialchars($servico['tipo_servico'] ?? 'Serviço sem descrição');
+                    $total = number_format($servico['total_geral'] ?? 0, 2, ',', '.');
+                    
+                    // Lista de Peças
+                    $pecas_usadas = [];
+                    if (!empty($servico['produtos'])) {
+                        foreach ($servico['produtos'] as $produto) {
+                            $pecas_usadas[] = "{$produto['qtd_usada']}x {$produto['nome']}";
+                        }
+                    }
+                    $lista_pecas = empty($pecas_usadas) ? 'Nenhuma peça registrada.' : implode(', ', $pecas_usadas);
+                ?>
+                <div class="list-group-item list-group-item-dark bg-dark text-light border-secondary mb-2 rounded">
+                    <div class="d-flex w-100 justify-content-between">
+                        <h5 class="mb-1 text-warning"><i class="fa-solid fa-file-invoice me-1"></i> Serviço
+                            #<?= $draftId ?> (Placa: <?= $placa ?>)</h5>
+                        <small class="text-muted">Total: R$ <?= $total ?></small>
+                    </div>
+                    <p class="mb-1">Cliente: **<?= $proprietario ?>** | Serviço: <?= $tipo ?></p>
+                    <p class="mb-1 text-primary"><i class="fa-solid fa-cube me-1"></i> Peças: <?= $lista_pecas ?></p>
+                    <small class="text-info">Salvo em: <?= date('d/m/Y H:i:s', $draftId) ?></small>
+
+                    <div class="mt-2 d-flex gap-2 flex-wrap">
+                        <button type="button" class="btn btn-sm btn-success btn-gerar-orcamento"
+                            data-draft-id="<?= $draftId ?>">
+                            <i class="fa-brands fa-whatsapp me-1"></i> Gerar Orçamento & Enviar (WA)
+                        </button>
+                        <button type="button" class="btn btn-sm btn-warning btn-continuar-edicao"
+                            data-draft-id="<?= $draftId ?>">
+                            <i class="fa-solid fa-edit me-1"></i> Continuar Edição
+                        </button>
+                        <a href="clientes.php?finalizar_servico=<?= $draftId ?>" class="btn btn-sm btn-primary">
+                            <i class="fa-solid fa-clipboard-check me-1"></i> Finalizar Serviço (Ir para Cliente)
+                        </a>
+                        <form action="" method="post" style="display:inline;"
+                            onsubmit="return confirm('Tem certeza que deseja remover este serviço pendente (Placa: <?= $placa ?>)?');">
+                            <input type="hidden" name="acao" value="remover_rascunho">
+                            <input type="hidden" name="draft_id" value="<?= $draftId ?>">
+                            <button type="submit" class="btn btn-sm btn-danger">
+                                <i class="fa-solid fa-times-circle me-1"></i> Excluir
+                            </button>
+                        </form>
+                    </div>
+                </div>
+                <?php endforeach; ?>
+            </div>
+            <?php endif; ?>
+        </div>
+
+        <div class="card bg-secondary text-light p-4 mb-4 border-0 shadow-lg">
+            <h4 class="mb-3 text-white"><i class="fa-solid fa-list-check me-2"></i> Cadastro de Produtos</h4>
+            <div class="d-flex justify-content-between mb-3">
+                <button type="button" class="btn btn-success" data-bs-toggle="modal" data-bs-target="#modalAdicionar">
+                    <i class="fa-solid fa-plus-circle me-1"></i> Adicionar Novo
+                </button>
+                <div class="input-group" style="width: 50%;">
+                    <span class="input-group-text bg-dark text-light border-secondary"><i
+                            class="fa-solid fa-search"></i></span>
+                    <input type="text" class="form-control bg-dark text-light border-secondary" id="buscaEstoque"
+                        placeholder="Buscar por ID ou Nome...">
+                </div>
+            </div>
+
+            <div class="table-responsive scrollable-table">
+                <table class="table table-dark table-striped table-hover align-middle">
+                    <thead>
+                        <tr>
+                            <th scope="col">ID</th>
+                            <th scope="col">Nome</th>
+                            <th scope="col">Preço Compra</th>
+                            <th scope="col">Preço Venda</th>
+                            <th scope="col">Estoque</th>
+                            <th scope="col">Ações</th>
+                        </tr>
+                    </thead>
+                    <tbody id="tabelaEstoqueBody">
+                        <?php foreach($produtos as $produto): ?>
+                        <tr class="clickable-row-venda" data-id="<?= htmlspecialchars($produto['id']) ?>"
+                            data-nome="<?= htmlspecialchars($produto['nome']) ?>"
+                            data-preco="<?= htmlspecialchars(number_format($produto['preco_venda'], 2, ',', '.')) ?>"
+                            data-estoque="<?= htmlspecialchars($produto['estoque']) ?>">
+                            <td><?= htmlspecialchars($produto['id']) ?></td>
+                            <td><?= htmlspecialchars($produto['nome']) ?></td>
+                            <td>R$ <?= htmlspecialchars(number_format($produto['preco_compra'], 2, ',', '.')) ?></td>
+                            <td>R$ <?= htmlspecialchars(number_format($produto['preco_venda'], 2, ',', '.')) ?></td>
+                            <td>
+                                <span class="<?= $produto['estoque'] <= 5 ? 'badge bg-danger' : 'badge bg-info' ?>">
+                                    <?= htmlspecialchars($produto['estoque']) ?>
+                                </span>
+                            </td>
+                            <td>
+                                <div class="d-flex gap-1">
+                                    <button type="button" class="btn btn-sm btn-primary btn-vender"
+                                        data-id="<?= htmlspecialchars($produto['id']) ?>">
+                                        <i class="fa-solid fa-cash-register"></i> Venda
+                                    </button>
+                                    <button type="button" class="btn btn-sm btn-warning btn-editar"
+                                        data-id="<?= htmlspecialchars($produto['id']) ?>"
+                                        data-nome="<?= htmlspecialchars($produto['nome']) ?>"
+                                        data-compra="<?= htmlspecialchars(number_format($produto['preco_compra'], 2, ',', '.')) ?>"
+                                        data-venda="<?= htmlspecialchars(number_format($produto['preco_venda'], 2, ',', '.')) ?>"
+                                        data-estoque="<?= htmlspecialchars($produto['estoque']) ?>">
+                                        <i class="fa-solid fa-edit"></i>
+                                    </button>
+                                    <button type="button" class="btn btn-sm btn-success btn-repor"
+                                        data-id="<?= htmlspecialchars($produto['id']) ?>">
+                                        <i class="fa-solid fa-box-open"></i> Repor
+                                    </button>
+                                    <form action="" method="post"
+                                        onsubmit="return confirm('Tem certeza que deseja excluir o produto ID <?= htmlspecialchars($produto['id']) ?>?');">
+                                        <input type="hidden" name="acao" value="excluir">
+                                        <input type="hidden" name="id" value="<?= htmlspecialchars($produto['id']) ?>">
+                                        <button type="submit" class="btn btn-sm btn-danger"><i
+                                                class="fa-solid fa-trash-alt"></i></button>
+                                    </form>
+                                </div>
+                            </td>
+                        </tr>
+                        <?php endforeach; ?>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <div class="row">
+            <div class="col-md-6 mb-4">
+                <div class="card bg-success text-white p-3 clickable-card shadow-lg" data-bs-toggle="modal"
+                    data-bs-target="#modalHistorico">
+                    <div class="card-body">
+                        <h5 class="card-title"><i class="fa-solid fa-chart-line me-2"></i> Lucro Total (Desde o último
+                            reset)</h5>
+                        <p class="card-text fs-3">R$ <?= number_format($lucroTotal, 2, ',', '.') ?></p>
+                        <p class="card-text"><small>Clique para ver o Histórico de Vendas</small></p>
+                    </div>
+                </div>
+            </div>
+            <div class="col-md-6 mb-4">
+                <div class="card bg-info text-dark p-3 shadow-lg">
+                    <div class="card-body">
+                        <h5 class="card-title"><i class="fa-solid fa-sack-dollar me-2"></i> Total Arrecadado (Vendas)
+                        </h5>
+                        <p class="card-text fs-3">R$ <?= number_format($totalArrecadado, 2, ',', '.') ?></p>
+                        <p class="card-text"><small>Soma do valor total das vendas registradas (bruto, sem
+                                taxas)</small></p>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+
+    <div class="modal fade" id="modalAdicionar" tabindex="-1" aria-labelledby="modalAdicionarLabel" aria-hidden="true">
+        <div class="modal-dialog">
+            <div class="modal-content bg-dark text-light">
+                <form action="" method="post">
+                    <div class="modal-header">
+                        <h5 class="modal-title" id="modalAdicionarLabel">Adicionar Novo Produto</h5>
+                        <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"
+                            aria-label="Close"></button>
+                    </div>
+                    <div class="modal-body">
+                        <input type="hidden" name="acao" value="adicionar">
+                        <div class="mb-3">
+                            <label for="add-nome" class="form-label">Nome do Produto</label>
+                            <input type="text" class="form-control bg-secondary text-light border-secondary"
+                                id="add-nome" name="nome" required>
+                        </div>
+                        <div class="mb-3">
+                            <label for="add-compra" class="form-label">Preço de Compra (Custo)</label>
+                            <input type="text" class="form-control bg-secondary text-light border-secondary currency"
+                                id="add-compra" name="preco_compra" value="0,00" required>
+                        </div>
+                        <div class="mb-3">
+                            <label for="add-venda" class="form-label">Preço de Venda</label>
+                            <input type="text" class="form-control bg-secondary text-light border-secondary currency"
+                                id="add-venda" name="preco_venda" value="0,00" required>
+                        </div>
+                        <div class="mb-3">
+                            <label for="add-estoque" class="form-label">Estoque Inicial</label>
+                            <input type="number" class="form-control bg-secondary text-light border-secondary"
+                                id="add-estoque" name="estoque" value="0" min="0" required>
+                        </div>
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancelar</button>
+                        <button type="submit" class="btn btn-success">Salvar Produto</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <div class="modal fade" id="modalEditar" tabindex="-1" aria-labelledby="modalEditarLabel" aria-hidden="true">
+        <div class="modal-dialog">
+            <div class="modal-content bg-dark text-light">
+                <form action="" method="post">
+                    <div class="modal-header">
+                        <h5 class="modal-title" id="modalEditarLabel">Editar Produto</h5>
+                        <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"
+                            aria-label="Close"></button>
+                    </div>
+                    <div class="modal-body">
+                        <input type="hidden" name="acao" value="editar">
+                        <input type="hidden" name="id" id="edit-id">
+                        <div class="mb-3">
+                            <label for="edit-nome" class="form-label">Nome do Produto</label>
+                            <input type="text" class="form-control bg-secondary text-light border-secondary"
+                                id="edit-nome" name="nome" required>
+                        </div>
+                        <div class="mb-3">
+                            <label for="edit-compra" class="form-label">Preço de Compra (Custo)</label>
+                            <input type="text" class="form-control bg-secondary text-light border-secondary currency"
+                                id="edit-compra" name="preco_compra" required>
+                        </div>
+                        <div class="mb-3">
+                            <label for="edit-venda" class="form-label">Preço de Venda</label>
+                            <input type="text" class="form-control bg-secondary text-light border-secondary currency"
+                                id="edit-venda" name="preco_venda" required>
+                        </div>
+                        <div class="mb-3">
+                            <label for="edit-estoque" class="form-label">Estoque Atual</label>
+                            <input type="number" class="form-control bg-secondary text-light border-secondary"
+                                id="edit-estoque" name="estoque" min="0" required>
+                        </div>
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancelar</button>
+                        <button type="submit" class="btn btn-warning">Salvar Alterações</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <div class="modal fade" id="modalRepor" tabindex="-1" aria-labelledby="modalReporLabel" aria-hidden="true">
+        <div class="modal-dialog">
+            <div class="modal-content bg-dark text-light">
+                <form action="" method="post">
+                    <div class="modal-header">
+                        <h5 class="modal-title" id="modalReporLabel">Reposição de Estoque</h5>
+                        <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"
+                            aria-label="Close"></button>
+                    </div>
+                    <div class="modal-body">
+                        <input type="hidden" name="acao" value="repor">
+                        <input type="hidden" name="id" id="repor-id">
+                        <p>Produto: <strong id="repor-nome"></strong></p>
+                        <div class="mb-3">
+                            <label for="repor-quantidade" class="form-label">Quantidade a Repor</label>
+                            <input type="number" class="form-control bg-secondary text-light border-secondary"
+                                id="repor-quantidade" name="quantidade" value="1" min="1" required>
+                        </div>
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancelar</button>
+                        <button type="submit" class="btn btn-success">Confirmar Reposição</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <div class="modal fade" id="modalVenda" tabindex="-1" aria-labelledby="modalVendaLabel" aria-hidden="true">
+        <div class="modal-dialog">
+            <div class="modal-content bg-dark text-light">
+                <form action="" method="post">
+                    <div class="modal-header">
+                        <h5 class="modal-title" id="modalVendaLabel"><i class="fa-solid fa-cash-register me-2"></i>
+                            Registrar Venda</h5>
+                        <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"
+                            aria-label="Close"></button>
+                    </div>
+                    <div class="modal-body">
+                        <input type="hidden" name="acao" value="vender">
+                        <input type="hidden" name="id" id="venda-id">
+                        <input type="hidden" name="total_original" id="venda-total-base">
+                        <p>Produto: <strong id="venda-nome"></strong></p>
+                        <p>Estoque Disponível: <strong id="venda-estoque"></strong></p>
+                        <p>Preço Unitário: <strong id="venda-preco-unitario-display"></strong></p>
+                        <input type="hidden" id="venda-preco-unitario" value="">
+
+                        <input type="hidden" name="taxa_cartao_oculta" id="venda-taxa-cartao-oculta" value="0.00">
+
+                        <div class="mb-3">
+                            <label for="venda-quantidade" class="form-label">Quantidade</label>
+                            <input type="number" class="form-control bg-secondary text-light border-secondary"
+                                id="venda-quantidade" name="quantidade" value="1" min="1" required>
+                        </div>
+
+                        <div class="mb-3">
+                            <label for="venda-pagamento" class="form-label">Forma de Pagamento</label>
+                            <select class="form-select bg-secondary text-light border-secondary" id="venda-pagamento"
+                                name="forma_pagamento">
+                                <option value="Dinheiro">Dinheiro</option>
+                                <option value="Pix">Pix</option>
+                                <option value="Cartão Crédito">Cartão Crédito (Com Taxa de Parcelamento)</option>
+                                <option value="Cartão Débito">Cartão Débito</option>
+                            </select>
+                        </div>
+
+                        <div id="venda-parcelas-container" class="mb-3" style="display: none;">
+                            <label for="venda-parcelas" class="form-label">Número de Parcelas</label>
+                            <select class="form-select bg-secondary text-light border-secondary" id="venda-parcelas"
+                                name="parcelas">
+                                <option value="1">1x (Crédito à Vista)</option>
+                                <option value="2">2x</option>
+                                <option value="3">3x</option>
+                                <option value="4">4x</option>
+                                <option value="5">5x</option>
+                                <option value="6">6x</option>
+                                <option value="7">7x</option>
+                                <option value="8">8x</option>
+                                <option value="9">9x</option>
+                                <option value="10">10x</option>
+                                <option value="11">11x</option>
+                                <option value="12">12x</option>
+                            </select>
+                        </div>
+
+                        <div id="venda-info-taxa" class="bg-dark p-2 rounded mb-3">
+                        </div>
+
+                        <div class="mb-3">
+                            <label for="venda-cliente" class="form-label">Nome do Cliente (Opcional)</label>
+                            <input type="text" class="form-control bg-secondary text-light border-secondary"
+                                id="venda-cliente" name="cliente" placeholder="Consumidor Final">
+                        </div>
+                        <div class="mb-3">
+                            <label for="venda-vendedor" class="form-label">Nome do Vendedor (Opcional)</label>
+                            <input type="text" class="form-control bg-secondary text-light border-secondary"
+                                id="venda-vendedor" name="vendedor">
+                        </div>
+
+                        <div class="mb-3">
+                            <label for="venda-total-final" class="form-label">Total a Pagar (R$)</label>
+                            <input type="text" class="form-control bg-dark text-warning border-warning"
+                                id="venda-total-final" name="total_final_venda_display" value="0,00" readonly>
+                            <input type="hidden" name="total_final_venda" id="venda-total-oculto">
+                        </div>
+
+                        <div class="mb-3">
+                            <label for="valor_pago_venda" class="form-label">Valor Recebido (Dinheiro)</label>
+                            <input type="text" class="form-control bg-secondary text-light border-secondary currency"
+                                id="valor_pago_venda" name="valor_pago_venda" value="0,00" required>
+                        </div>
+                        <div class="mb-3">
+                            <label for="venda-troco" class="form-label">Troco (R$)</label>
+                            <input type="text" class="form-control bg-dark text-success border-success" id="venda-troco"
+                                name="troco_venda_display" value="0,00" readonly>
+                        </div>
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancelar</button>
+                        <button type="submit" class="btn btn-primary">Finalizar Venda</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <div class="modal fade" id="modalVendaSucesso" tabindex="-1" aria-labelledby="modalVendaSucessoLabel"
+        aria-hidden="true">
+        <div class="modal-dialog">
+            <div class="modal-content bg-dark text-light">
+                <div class="modal-header">
+                    <h5 class="modal-title" id="modalVendaSucessoLabel"><i class="fa-solid fa-receipt me-2"></i>
+                        Venda
+                        Registrada com Sucesso!</h5>
+                    <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"
+                        aria-label="Close"></button>
+                </div>
+                <div class="modal-body">
+                    <p>Cliente: <strong id="nota-cliente"></strong></p>
+                    <p>Forma de Pagamento: <strong id="nota-forma-pagamento"></strong> <span id="nota-parcelas"
+                            class="text-info"></span></p>
+                    <p id="nota-taxa-card" class="text-danger"></p>
+                    <hr>
+                    <h6>Itens Vendidos:</h6>
+                    <ul id="nota-itens">
+                    </ul>
+                    <hr>
+                    <h4 class="text-warning">Total: <strong id="nota-total"></strong></h4>
+                    <p class="mb-1">Valor Pago: <strong id="nota-valor-pago"></strong></p>
+                    <p class="mb-0">Troco: <strong id="nota-troco"></strong></p>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-primary" data-bs-dismiss="modal">Fechar</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="modal fade" id="modalHistorico" tabindex="-1" aria-labelledby="modalHistoricoLabel" aria-hidden="true">
+        <div class="modal-dialog modal-xl modal-dialog-scrollable">
+            <div class="modal-content bg-dark text-light">
+                <div class="modal-header">
+                    <h5 class="modal-title" id="modalHistoricoLabel"><i class="fa-solid fa-history me-2"></i> Histórico
+                        de Vendas</h5>
+                    <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"
+                        aria-label="Close"></button>
+                </div>
+                <div class="modal-body">
+                    <h5 class="text-success mb-3">Lucro Total Acumulado: R$
+                        <?= number_format($lucroTotal, 2, ',', '.') ?></h5>
+                    <div class="table-responsive">
+                        <table class="table table-dark table-striped table-hover align-middle">
+                            <thead>
+                                <tr>
+                                    <th scope="col">Data</th>
+                                    <th scope="col">Descrição</th>
+                                    <th scope="col">Qtd</th>
+                                    <th scope="col" class="text-success">Lucro (R$)</th>
+                                    <th scope="col">Total Base (R$)</th>
+                                    <th scope="col">Ação</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <?php foreach(array_reverse($vendas, true) as $indice => $venda): 
+                                    $campos = explode("|", $venda);
+                                    if(count($campos) < 5) continue; // Pula linhas inválidas
+                                    $data = date('d/m/Y H:i', strtotime($campos[0]));
+                                    $nome = htmlspecialchars($campos[1]);
+                                    $qtd = htmlspecialchars($campos[2]);
+                                    $lucro = number_format(floatval($campos[3]), 2, ',', '.');
+                                    $totalBase = number_format(floatval($campos[4]), 2, ',', '.');
+                                ?>
+                                <tr>
+                                    <td><?= $data ?></td>
+                                    <td><?= $nome ?></td>
+                                    <td><?= $qtd ?></td>
+                                    <td class="text-success">R$ <?= $lucro ?></td>
+                                    <td>R$ <?= $totalBase ?></td>
+                                    <td>
+                                        <form action="" method="post"
+                                            onsubmit="return confirm('Tem certeza que deseja remover esta transação de <?= $nome ?>? Isso ajustará o estoque e o lucro total.');">
+                                            <input type="hidden" name="acao" value="remover_venda">
+                                            <input type="hidden" name="indice" value="<?= $indice ?>">
+                                            <button type="submit" class="btn btn-sm btn-danger"><i
+                                                    class="fa-solid fa-undo me-1"></i> Remover</button>
+                                        </form>
+                                    </td>
+                                </tr>
+                                <?php endforeach; ?>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+                <div class="modal-footer d-flex justify-content-between">
+                    <form action="" method="post"
+                        onsubmit="return confirm('ATENÇÃO: Você tem certeza que deseja zerar TODO o histórico de vendas e o Lucro Total? Esta ação não pode ser desfeita!');">
+                        <input type="hidden" name="acao" value="limpar_historico">
+                        <button type="submit" class="btn btn-danger"><i class="fa-solid fa-eraser me-1"></i> Zerar
+                            Histórico de Vendas/Lucro</button>
+                    </form>
+                    <form action="" method="post"
+                        onsubmit="return confirm('⚠️ **AÇÃO CRÍTICA**: Isso APAGARÁ TODOS os dados do sistema (Estoque, Vendas, Lucro, Clientes, Agendamentos, etc.). Esta ação é irreversível.');">
+                        <input type="hidden" name="acao" value="resetar_sistema">
+                        <button type="submit" class="btn btn-outline-danger"><i
+                                class="fa-solid fa-skull-crossbones me-1"></i> Resetar SISTEMA COMPLETO</button>
+                    </form>
+                </div>
+            </div>
+        </div>
+    </div>
+
+
+    <div class="modal fade" id="modalRegistrarServico" tabindex="-1" aria-labelledby="modalRegistrarServicoLabel"
+        aria-hidden="true">
+        <div class="modal-dialog modal-lg">
+            <div class="modal-content bg-dark text-light">
+                <form action="" method="post" id="form-servico-rascunho">
+                    <div class="modal-header">
+                        <h5 class="modal-title" id="modalRegistrarServicoLabel"><i
+                                class="fa-solid fa-car-side me-2"></i>
+                            Registrar Novo Serviço</h5>
+                        <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"
+                            aria-label="Close"></button>
+                    </div>
+                    <div class="modal-body">
+                        <input type="hidden" name="acao" value="salvar_servico_temp">
+                        <input type="hidden" name="draft_id" id="servico-draft-id" value=""> <input type="hidden"
+                            name="servico_taxa_cartao_oculta" id="servico-taxa-cartao-oculta" value="0.00">
+                        <input type="hidden" name="servico_total_geral_com_taxa_display"
+                            id="servico-total-geral-com-taxa-oculto" value="0.00">
+
+
+                        <h6 class="text-info mb-3">Informações do Serviço</h6>
+                        <div class="row g-3">
+                            <div class="col-md-6">
+                                <label for="tipo_servico" class="form-label">Tipo de Serviço</label>
+                                <input type="text" class="form-control bg-secondary text-light border-secondary"
+                                    id="tipo_servico" name="tipo_servico" placeholder="Ex: Revisão, Troca de Bateria"
+                                    required>
+                            </div>
+                            <div class="col-md-6">
+                                <label for="mao_de_obra" class="form-label">Valor Mão de Obra (R$)</label>
+                                <input type="text"
+                                    class="form-control bg-secondary text-light border-secondary currency"
+                                    id="mao_de_obra" name="mao_de_obra" value="0,00" required>
+                            </div>
+                            <div class="col-md-6">
+                                <label for="forma_pagamento_servico" class="form-label">Forma de Pagamento</label>
+                                <select class="form-select bg-secondary text-light border-secondary"
+                                    id="forma_pagamento_servico" name="forma_pagamento_servico">
+                                    <option value="Dinheiro">Dinheiro</option>
+                                    <option value="Pix">Pix</option>
+                                    <option value="Cartão Crédito">Cartão Crédito (Com Taxa de Parcelamento)</option>
+                                    <option value="Cartão Débito">Cartão Débito</option>
+                                    <option value="Fiado">Fiado (Anotar em Finanças)</option>
+                                </select>
+                            </div>
+
+                            <div class="col-md-6" id="servico-parcelas-container" style="display: none;">
+                                <label for="servico-parcelas" class="form-label">Número de Parcelas</label>
+                                <select class="form-select bg-secondary text-light border-secondary"
+                                    id="servico-parcelas" name="servico_parcelas">
+                                    <option value="1">1x (Crédito à Vista)</option>
+                                    <option value="2">2x</option>
+                                    <option value="3">3x</option>
+                                    <option value="4">4x</option>
+                                    <option value="5">5x</option>
+                                    <option value="6">6x</option>
+                                    <option value="7">7x</option>
+                                    <option value="8">8x</option>
+                                    <option value="9">9x</option>
+                                    <option value="10">10x</option>
+                                    <option value="11">11x</option>
+                                    <option value="12">12x</option>
+                                </select>
+                            </div>
+
+                        </div>
+
+                        <h6 class="text-info my-3">Informações do Cliente/Veículo</h6>
+                        <div class="row g-3">
+                            <div class="col-md-6">
+                                <label for="placa" class="form-label">Placa do Veículo (Busca Rápida)</label>
+                                <input type="text" class="form-control bg-secondary text-light border-secondary"
+                                    id="placa" name="placa" placeholder="ABC1234" required>
+                            </div>
+                            <div class="col-md-6">
+                                <label for="proprietario" class="form-label">Nome do Proprietário</label>
+                                <input type="text" class="form-control bg-secondary text-light border-secondary"
+                                    id="proprietario" name="proprietario" placeholder="João da Silva" required>
+                            </div>
+                            <div class="col-md-6">
+                                <label for="telefone" class="form-label">Telefone (Whatsapp)</label>
+                                <input type="text" class="form-control bg-secondary text-light border-secondary"
+                                    id="telefone" name="telefone" placeholder="(99) 99999-9999" required>
+                            </div>
+                            <div class="col-md-6">
+                                <label for="ano_veiculo" class="form-label">Ano/Modelo do Veículo</label>
+                                <input type="text" class="form-control bg-secondary text-light border-secondary"
+                                    id="ano_veiculo" name="ano_veiculo" placeholder="Ex: 2020/2021">
+                            </div>
+                        </div>
+
+                        <h6 class="text-warning my-3">Produtos Utilizados (Peças)</h6>
+                        <div id="produtos-servico-list" class="mb-3">
+                            <div class="table-responsive">
+                                <table class="table table-dark table-striped table-hover align-middle mb-0">
+                                    <thead>
+                                        <tr>
+                                            <th>ID</th>
+                                            <th>Nome</th>
+                                            <th>Preço Unit.</th>
+                                            <th>Qtd. Usada</th>
+                                            <th>Subtotal</th>
+                                            <th>Ação</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody id="servico-produtos-body">
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+
+                        <div class="input-group mb-3">
+                            <span class="input-group-text bg-dark text-light border-secondary"><i
+                                    class="fa-solid fa-search"></i></span>
+                            <input type="text" class="form-control bg-dark text-light border-secondary"
+                                id="buscaProdutoServico" placeholder="Buscar peça por ID ou Nome para adicionar...">
+                        </div>
+                        <p class="text-muted small" id="infoBuscaServico">Selecione um produto abaixo para adicionar ao
+                            serviço.</p>
+
+                        <div class="table-responsive mb-3" style="max-height: 150px; overflow-y: auto;">
+                            <table class="table table-sm table-dark table-striped table-hover align-middle">
+                                <thead class="sticky-top bg-dark">
+                                    <tr>
+                                        <th>ID</th>
+                                        <th>Nome</th>
+                                        <th>Estoque</th>
+                                        <th>Preço Venda</th>
+                                        <th>Adicionar</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="servico-busca-resultados">
+                                </tbody>
+                            </table>
+                        </div>
+
+                        <input type="hidden" id="servico-total-produtos-oculto" name="servico_total_produtos" value="0">
+                        <input type="hidden" id="servico-total-geral-oculto" name="total_geral" value="0">
+                        <div class="bg-dark p-3 rounded">
+                            <p class="h6 mb-1 d-flex justify-content-between">Total Produtos: <span
+                                    id="servico-total-produtos">R$ 0,00</span></p>
+                            <p class="h6 mb-1 d-flex justify-content-between">Mão de Obra: <span
+                                    id="servico-total-mao-obra">R$ 0,00</span></p>
+                            <hr class="border-secondary my-2">
+
+                            <div id="servico-info-taxa" class="p-2 rounded mb-2">
+                            </div>
+
+                            <p class="h5 mb-0 d-flex justify-content-between text-warning">Total Geral (Final): <span
+                                    id="servico-total-geral-com-taxa">R$ 0,00</span></p>
+                        </div>
+
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancelar</button>
+                        <button type="submit" class="btn btn-info" id="btn-salvar-rascunho"><i
+                                class="fa-solid fa-save me-1"></i> Salvar Rascunho / Pendente</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
+
+    <script>
+    // Tabela de taxas de Crédito da Ton Pro (Plano Ton Super - Repasse total da taxa)
+    // Valores em porcentagem (Ex: 4.98 para 4,98%)
+    const TAXAS_CREDITO = {
+        1: 4.98, // Crédito à vista
+        2: 9.91,
+        3: 11.29,
+        4: 12.64,
+        5: 13.97,
+        6: 15.27,
+        7: 16.55,
+        8: 17.81,
+        9: 19.04,
+        10: 20.24,
+        11: 21.43,
+        12: 22.59
+    };
+
+    // Taxas Fixas para Débito e Pix/QR Code
+    const TAXA_DEBITO = 1.98; // Ex: 1,98%
+    const TAXA_PIX = 0; // Ex: 0%
+
+    const CLIENTES = <?= json_encode($clientes) ?>; // Cliente data from PHP
+    const servicosRascunhoJS = <?= json_encode($servicosRascunho) ?>; // Draft data from PHP
+
+    // Função utilitária para formatar valores para o padrão de moeda brasileira (R$ X.XXX,XX)
+    function formatarMoeda(valor) {
+        if (typeof valor !== 'number') {
+            // Tenta limpar e converter se for string (necessário para inputs)
+            valor = parseFloat(String(valor).replace(/\./g, '').replace(',', '.')) || 0;
+        }
+        return valor.toLocaleString('pt-BR', {
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 2
+        });
+    }
+
+    // Utility function to format phone number
+    function formatarTelefone(telefone) {
+        // Remove tudo que não for dígito
+        telefone = String(telefone).replace(/\D/g, '');
+        if (telefone.length === 11) {
+            // (99) 99999-9999
+            return `(${telefone.substring(0, 2)}) ${telefone.substring(2, 7)}-${telefone.substring(7)}`;
+        } else if (telefone.length === 10) {
+            // (99) 9999-9999
+            return `(${telefone.substring(0, 2)}) ${telefone.substring(2, 6)}-${telefone.substring(6)}`;
+        }
+        return telefone; // Retorna sem formatação se não for 10 ou 11 dígitos
+    }
+
+    // Função utilitária para limpar e preparar campos de moeda
+    document.querySelectorAll('.currency').forEach(input => {
+        input.addEventListener('input', function(e) {
+            let value = e.target.value;
+            // 1. Remove tudo que não for dígito ou vírgula
+            value = value.replace(/[^\d,]/g, '');
+
+            // Tratar a entrada para um formato limpo (vírgula como decimal)
+            // Se tiver mais de uma vírgula, usa apenas a primeira como decimal
+            const parts = value.split(',');
+            if (parts.length > 2) {
+                value = parts[0] + ',' + parts.slice(1).join('');
+            }
+
+            // Remove pontos de milhar temporariamente e converte para número
+            let num = parseFloat(value.replace(/\./g, '').replace(',', '.')) || 0;
+
+            // Formata com ponto de milhar (apenas visual)
+            e.target.value = formatarMoeda(num);
+
+            // Dispara o cálculo de venda/serviço (se aplicável)
+            if (e.target.id === 'valor_pago_venda' || e.target.id === 'venda-quantidade' || e.target
+                .id === 'venda-pagamento' || e.target.id === 'venda-parcelas') {
+                calcularTotalVenda();
+            }
+            if (e.target.id === 'mao_de_obra' || e.target.id === 'forma_pagamento_servico' || e.target
+                .id === 'servico-parcelas') {
+                calcularTotalServico();
+            }
+        });
+        // Inicializa formatado se houver valor
+        if (input.value) {
+            let num = parseFloat(input.value.replace(/\./g, '').replace(',', '.')) || 0;
+            input.value = formatarMoeda(num);
+        }
+    });
+
+
+    // --------------------------------------------------------------------------------
+    // LÓGICA DE VENDA DIRETA (MODAL VENDA)
+    // --------------------------------------------------------------------------------
+
+    function calcularTotalVenda() {
+        const qtd = parseInt(document.getElementById('venda-quantidade').value) || 0;
+        // Pega o preço em formato BR e converte para float
+        const preco = parseFloat(document.getElementById('venda-preco-unitario').value.replace(',', '.')) || 0;
+        const formaPagamento = document.getElementById('venda-pagamento').value;
+        const parcelas = parseInt(document.getElementById('venda-parcelas').value) || 1;
+
+        const subtotal = qtd * preco;
+        let taxaPercentual = 0;
+        let infoTaxaHtml = '';
+
+        // Exibir/Ocultar o campo de parcelas
+        const parcelasContainer = document.getElementById('venda-parcelas-container');
+        if (formaPagamento === 'Cartão Crédito') {
+            parcelasContainer.style.display = 'block';
+            taxaPercentual = TAXAS_CREDITO[parcelas] || TAXAS_CREDITO[1]; // Pega a taxa correta
+        } else {
+            parcelasContainer.style.display = 'none';
+            if (formaPagamento === 'Cartão Débito') {
+                taxaPercentual = TAXA_DEBITO;
+            } else {
+                taxaPercentual = TAXA_PIX; // 0% para Dinheiro/Pix
+            }
+        }
+
+        // O cálculo é feito sobre o subtotal
+        let taxaCartao = subtotal * (taxaPercentual / 100);
+        let totalComTaxa = subtotal + taxaCartao;
+
+        // Prepara as informações de taxa
+        if (formaPagamento === 'Cartão Crédito' || formaPagamento === 'Cartão Débito') {
+
+            let textoParcela = formaPagamento === 'Cartão Crédito' ?
+                `${parcelas}x de R$ ${formatarMoeda(totalComTaxa / parcelas)}` : 'À Vista';
+
+            infoTaxaHtml = `
+                    <p class="mb-0 text-success">
+                        <i class="fa-solid fa-credit-card me-1"></i> Taxa da maquininha (${taxaPercentual.toFixed(2).replace('.', ',')}%)
+                    </p>
+                    <p class="mb-0 text-white">
+                        <i class="fa-solid fa-money-bill-transfer me-1"></i> Custo da Taxa (Cálculo): R$ ${formatarMoeda(taxaCartao)}
+                    </p>
+                    <hr class="border-secondary my-1">
+                    <p class="mb-0 text-warning"><i class="fa-solid fa-hand-holding-dollar me-1"></i> Cliente pagará: R$ ${formatarMoeda(totalComTaxa)} (${textoParcela})</p>
+                `;
+        } else {
+            // Limpa a taxa para Dinheiro/Pix
+            taxaCartao = 0;
+            totalComTaxa = subtotal;
+            infoTaxaHtml = '';
+        }
+
+        // Envia o CUSTO da taxa para o PHP (para calcular o lucro corretamente)
+        document.getElementById('venda-taxa-cartao-oculta').value = taxaCartao.toFixed(2);
+
+        // Atualiza os campos de valor
+        document.getElementById('venda-total-base').value = formatarMoeda(subtotal);
+        document.getElementById('venda-total-final').value = formatarMoeda(totalComTaxa);
+        document.getElementById('venda-total-oculto').value = totalComTaxa;
+        document.getElementById('venda-info-taxa').innerHTML = infoTaxaHtml;
+
+        // Calcula e exibe o troco
+        const valorPagoInput = parseFloat(document.getElementById('valor_pago_venda').value.replace(/\./g, '').replace(
+            ',', '.')) || 0;
+        const troco = valorPagoInput - totalComTaxa;
+        document.getElementById('venda-troco').value = troco >= 0 ? formatarMoeda(troco) : formatarMoeda(0);
+    }
+
+    // Inicialização do Modal Venda (após clique na linha)
+    document.getElementById('modalVenda').addEventListener('show.bs.modal', function(event) {
+        const button = event.relatedTarget;
+        const id = button.getAttribute('data-id');
+
+        let nome, preco, estoque;
+        if (button.tagName === 'TR' || button.classList.contains('clickable-row-venda')) {
+            const row = button.tagName === 'TR' ? button : button.closest('tr');
+            nome = row.getAttribute('data-nome');
+            preco = row.getAttribute('data-preco');
+            estoque = row.getAttribute('data-estoque');
+        } else {
+            const row = button.closest('tr');
+            nome = row.getAttribute('data-nome');
+            preco = row.getAttribute('data-preco');
+            estoque = row.getAttribute('data-estoque');
+        }
+
+        document.getElementById('venda-id').value = id;
+        document.getElementById('venda-nome').textContent = nome;
+        document.getElementById('venda-estoque').textContent = estoque;
+        document.getElementById('venda-preco-unitario-display').textContent = 'R$ ' + preco;
+        document.getElementById('venda-preco-unitario').value = preco;
+
+        document.getElementById('venda-quantidade').value = 1;
+        document.getElementById('venda-quantidade').max = estoque;
+        document.getElementById('venda-pagamento').value = 'Dinheiro';
+        document.getElementById('venda-parcelas').value = 1; // Reseta parcelas
+        document.getElementById('valor_pago_venda').value = preco; // Valor Pago inicial = Preço
+
+        calcularTotalVenda();
+    });
+
+    // Ouve mudanças na quantidade, forma de pagamento e parcelas
+    document.getElementById('venda-quantidade').addEventListener('input', calcularTotalVenda);
+    document.getElementById('venda-pagamento').addEventListener('change', calcularTotalVenda);
+    document.getElementById('venda-parcelas').addEventListener('change', calcularTotalVenda);
+    document.getElementById('valor_pago_venda').addEventListener('input', calcularTotalVenda);
+
+    // --------------------------------------------------------------------------------
+    // LÓGICA DE SERVIÇO (MODAL REGISTRAR SERVIÇO)
+    // --------------------------------------------------------------------------------
+
+    let produtosServico = {};
+    const estoqueProdutos = <?= json_encode($produtos) ?>;
+
+    /**
+     * Funções de preenchimento automático para o modal de serviço.
+     */
+    function buscarClienteEPreencher() {
+        const placaInput = document.getElementById('placa');
+        const proprietarioInput = document.getElementById('proprietario');
+        const telefoneInput = document.getElementById('telefone');
+
+        // Normaliza a placa (remove caracteres e coloca em maiúscula)
+        const placaChave = placaInput.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
+
+        if (CLIENTES[placaChave]) {
+            const cliente = CLIENTES[placaChave];
+            proprietarioInput.value = cliente.nome;
+            telefoneInput.value = formatarTelefone(cliente.telefone);
+        }
+    }
+
+    // Event listener para a placa (para preenchimento automático)
+    document.getElementById('placa').addEventListener('blur', buscarClienteEPreencher);
+
+    // Event listener para formatar telefone
+    document.getElementById('telefone').addEventListener('input', function(e) {
+        let input = e.target;
+        // Salva o valor atual sem formatação para calcular a posição do cursor
+        const originalValue = input.value.replace(/\D/g, '');
+        const start = input.selectionStart;
+
+        // Formata o valor
+        input.value = formatarTelefone(originalValue);
+
+        // Tenta ajustar a posição do cursor (opcional, mas melhora a UX)
+        // Lógica complexa de ajuste de cursor omitida para brevidade.
+    });
+
+
+    function calcularTotalServico() {
+        const maoDeObra = parseFloat(document.getElementById('mao_de_obra').value.replace(/\./g, '').replace(',',
+            '.')) || 0;
+        const totalProdutos = parseFloat(document.getElementById('servico-total-produtos-oculto').value.replace(/\./g,
+            '').replace(',', '.')) || 0;
+        const formaPagamento = document.getElementById('forma_pagamento_servico').value;
+        const parcelas = parseInt(document.getElementById('servico-parcelas').value) || 1;
+
+        const subtotal = maoDeObra + totalProdutos;
+        let taxaPercentual = 0;
+        let infoTaxaHtml = '';
+
+        // Exibir/Ocultar o campo de parcelas
+        const parcelasContainer = document.getElementById('servico-parcelas-container');
+        if (formaPagamento === 'Cartão Crédito') {
+            parcelasContainer.style.display = 'block';
+            taxaPercentual = TAXAS_CREDITO[parcelas] || TAXAS_CREDITO[1]; // Pega a taxa correta
+        } else {
+            parcelasContainer.style.display = 'none';
+            if (formaPagamento === 'Cartão Débito') {
+                taxaPercentual = TAXA_DEBITO;
+            } else if (formaPagamento === 'Pix') {
+                taxaPercentual = TAXA_PIX;
+            } else {
+                taxaPercentual = 0; // Dinheiro ou Fiado
+            }
+        }
+
+        // O cálculo é feito sobre o subtotal
+        let taxaCartao = subtotal * (taxaPercentual / 100);
+        let totalComTaxa = subtotal + taxaCartao;
+
+        // Prepara as informações de taxa
+        if (formaPagamento === 'Cartão Crédito' || formaPagamento === 'Cartão Débito') {
+
+            let textoParcela = formaPagamento === 'Cartão Crédito' ?
+                `${parcelas}x de R$ ${formatarMoeda(totalComTaxa / parcelas)}` : 'À Vista';
+
+            infoTaxaHtml = `
+                    <p class="mb-0 text-success">
+                        <i class="fa-solid fa-credit-card me-1"></i> Taxa da maquininha (${taxaPercentual.toFixed(2).replace('.', ',')}%)
+                    </p>
+                    <p class="mb-0 text-white">
+                        <i class="fa-solid fa-money-bill-transfer me-1"></i> Custo da Taxa (Cálculo): R$ ${formatarMoeda(taxaCartao)}
+                    </p>
+                    <hr class="border-secondary my-1">
+                    <p class="mb-0 text-warning"><i class="fa-solid fa-hand-holding-dollar me-1"></i> Cliente pagará: R$ ${formatarMoeda(totalComTaxa)} (${textoParcela})</p>
+                `;
+        } else {
+            // Limpa a taxa para Dinheiro/Pix/Fiado
+            taxaCartao = 0;
+            totalComTaxa = subtotal;
+            infoTaxaHtml = '';
+        }
+
+        // Envia o CUSTO da taxa para o PHP
+        document.getElementById('servico-taxa-cartao-oculta').value = taxaCartao.toFixed(2);
+        document.getElementById('servico-total-geral-com-taxa-oculto').value = totalComTaxa.toFixed(2);
+
+        // Atualiza os campos visuais
+        document.getElementById('servico-total-mao-obra').textContent = 'R$ ' + formatarMoeda(maoDeObra);
+        document.getElementById('servico-total-geral-com-taxa').textContent = 'R$ ' + formatarMoeda(totalComTaxa);
+        document.getElementById('servico-total-produtos').textContent = 'R$ ' + formatarMoeda(totalProdutos);
+        document.getElementById('servico-total-geral-oculto').value = totalComTaxa;
+
+        // Atualiza a área de informação da taxa/parcelamento
+        document.getElementById('servico-info-taxa').innerHTML = infoTaxaHtml;
+    }
+
+    // Ouve a mudança na Mão de Obra, Forma de Pagamento e Parcelas para recalcular o total
+    document.getElementById('mao_de_obra').addEventListener('input', calcularTotalServico);
+    document.getElementById('forma_pagamento_servico').addEventListener('change', calcularTotalServico);
+    document.getElementById('servico-parcelas').addEventListener('change', calcularTotalServico);
+
+    function recalcularTotalProdutos() {
+        let novoTotal = 0;
+        const produtosBody = document.getElementById('servico-produtos-body');
+
+        // Percorre os produtosServico para garantir que estamos usando a fonte de dados correta
+        for (const id in produtosServico) {
+            const item = produtosServico[id];
+            novoTotal += item.preco_venda * item.qtd_usada;
+        }
+
+        // Atualiza o campo oculto com o novo total (em formato BR para ser lido corretamente pelo PHP no POST)
+        document.getElementById('servico-total-produtos-oculto').value = formatarMoeda(novoTotal);
+
+        // Recalcula o total geral do serviço
+        calcularTotalServico();
+    }
+
+    function renderizarProdutosServico() {
+        const body = document.getElementById('servico-produtos-body');
+        body.innerHTML = '';
+        let totalProdutos = 0;
+
+        for (const id in produtosServico) {
+            const item = produtosServico[id];
+            const subtotal = item.preco_venda * item.qtd_usada;
+            totalProdutos += subtotal;
+
+            const newRow = `
+                    <tr data-id="${item.id}">
+                        <td><input type="hidden" name="produtos_servico[${item.id}]" value="${item.qtd_usada}"> ${item.id}</td>
+                        <td>${item.nome}</td>
+                        <td>R$ ${formatarMoeda(item.preco_venda)}</td>
+                        <td>
+                            <input type="number" class="form-control form-control-sm bg-dark text-light border-secondary" 
+                                value="${item.qtd_usada}" min="1" max="${item.estoque_disponivel}" data-id="${item.id}"
+                                style="width: 70px;" onchange="atualizarQtdProdutoServico(this)">
+                        </td>
+                        <td>R$ ${formatarMoeda(subtotal)}</td>
+                        <td>
+                            <button type="button" class="btn btn-sm btn-danger" onclick="removerProdutoServico('${item.id}')">
+                                <i class="fa-solid fa-trash-alt"></i>
+                            </button>
+                        </td>
+                    </tr>
+                `;
+            body.insertAdjacentHTML('beforeend', newRow);
+        }
+
+        // O campo deve ser atualizado no formato BR para o PHP
+        document.getElementById('servico-total-produtos-oculto').value = formatarMoeda(totalProdutos);
+        calcularTotalServico(); // Recalcula o total geral
+    }
+
+    function adicionarProdutoServico(id, qtd = 1) {
+        if (estoqueProdutos[id]) {
+            const produto = estoqueProdutos[id];
+
+            if (produtosServico[id]) {
+                const novaQtd = produtosServico[id].qtd_usada + qtd;
+                if (novaQtd > produto.estoque) {
+                    alert(`Estoque insuficiente. Máximo: ${produto.estoque} unidades.`);
+                    return;
+                }
+                produtosServico[id].qtd_usada = novaQtd;
+            } else {
+                if (qtd > produto.estoque) {
+                    alert(`Estoque insuficiente. Máximo: ${produto.estoque} unidades.`);
+                    return;
+                }
+                produtosServico[id] = {
+                    id: produto.id,
+                    nome: produto.nome,
+                    preco_venda: parseFloat(produto.preco_venda),
+                    preco_compra: parseFloat(produto.preco_compra),
+                    estoque_disponivel: produto.estoque,
+                    qtd_usada: qtd
+                };
+            }
+
+            renderizarProdutosServico();
+            document.getElementById('buscaProdutoServico').value = '';
+            document.getElementById('servico-busca-resultados').innerHTML = '';
+        } else {
+            alert('Produto não encontrado.');
+        }
+    }
+
+    function removerProdutoServico(id) {
+        if (produtosServico[id]) {
+            delete produtosServico[id];
+            renderizarProdutosServico();
+        }
+    }
+
+    function atualizarQtdProdutoServico(input) {
+        const id = input.getAttribute('data-id');
+        let novaQtd = parseInt(input.value) || 0;
+        const estoqueMax = parseInt(input.max) || 0;
+
+        if (novaQtd < 1) {
+            novaQtd = 1;
+            input.value = 1;
+        }
+        if (novaQtd > estoqueMax) {
+            alert(`Estoque insuficiente. Máximo: ${estoqueMax} unidades.`);
+            novaQtd = estoqueMax;
+            input.value = estoqueMax;
+        }
+
+        if (produtosServico[id]) {
+            produtosServico[id].qtd_usada = novaQtd;
+            renderizarProdutosServico();
+        }
+    }
+
+    // Lógica de Busca de Produto para Serviço
+    document.getElementById('buscaProdutoServico').addEventListener('input', function(e) {
+        const termo = e.target.value.toLowerCase();
+        const resultadosBody = document.getElementById('servico-busca-resultados');
+        resultadosBody.innerHTML = '';
+
+        if (termo.length < 2) {
+            document.getElementById('infoBuscaServico').textContent =
+                'Selecione um produto abaixo para adicionar ao serviço.';
+            return;
+        }
+
+        document.getElementById('infoBuscaServico').textContent =
+            'Clique no botão "Adicionar" para incluir o produto no serviço.';
+
+        let resultadosEncontrados = 0;
+        for (const id in estoqueProdutos) {
+            const produto = estoqueProdutos[id];
+            if (produto.nome.toLowerCase().includes(termo) || id.includes(termo)) {
+                resultadosEncontrados++;
+                const row = `
+                        <tr>
+                            <td>${produto.id}</td>
+                            <td>${produto.nome}</td>
+                            <td>${produto.estoque}</td>
+                            <td>R$ ${formatarMoeda(produto.preco_venda)}</td>
+                            <td>
+                                <button type="button" class="btn btn-sm btn-info" onclick="adicionarProdutoServico('${produto.id}')" ${produto.estoque <= 0 ? 'disabled' : ''}>
+                                    <i class="fa-solid fa-cart-plus"></i>
+                                </button>
+                            </td>
+                        </tr>
+                    `;
+                resultadosBody.insertAdjacentHTML('beforeend', row);
+            }
+        }
+
+        if (resultadosEncontrados === 0) {
+            resultadosBody.innerHTML =
+                '<tr><td colspan="5" class="text-center text-danger">Nenhum produto encontrado.</td></tr>';
+            document.getElementById('infoBuscaServico').textContent =
+                'Nenhum produto no estoque corresponde à busca.';
+        }
+    });
+
+    // Lógica para carregar os dados do rascunho para edição
+    document.querySelectorAll('.btn-continuar-edicao').forEach(button => {
+        button.addEventListener('click', function() {
+            const draftId = this.getAttribute('data-draft-id');
+            const servico = servicosRascunhoJS[draftId];
+
+            if (servico) {
+                produtosServico = {};
+                for (const id in servico.produtos) {
+                    const item = servico.produtos[id];
+                    produtosServico[id] = {
+                        id: item.id,
+                        nome: item.nome,
+                        preco_venda: parseFloat(item.preco_venda),
+                        preco_compra: parseFloat(item.preco_compra),
+                        estoque_disponivel: parseFloat(item.estoque_disponivel),
+                        qtd_usada: parseInt(item.qtd_usada),
+                    };
+                }
+
+                // Preenche os campos do formulário
+                document.getElementById('servico-draft-id').value = servico.id;
+                document.getElementById('tipo_servico').value = servico.tipo_servico;
+                document.getElementById('proprietario').value = servico.proprietario;
+                document.getElementById('placa').value = servico.placa;
+                document.getElementById('telefone').value = formatarTelefone(servico.telefone ||
+                    ''); // NOVO: Telefone
+                document.getElementById('ano_veiculo').value = servico.ano_veiculo || '';
+                document.getElementById('mao_de_obra').value = formatarMoeda(servico.mao_de_obra);
+                document.getElementById('forma_pagamento_servico').value = servico.forma_pagamento;
+                document.getElementById('servico-parcelas').value = servico.parcelas || 1; // NOVO
+
+                // Atualiza o botão de salvar
+                document.getElementById('btn-salvar-rascunho').innerHTML =
+                    '<i class="fa-solid fa-save me-1"></i> Atualizar Rascunho / Pendente';
+
+                // Renderiza os produtos e recalcula totais
+                renderizarProdutosServico();
+
+                const modal = new bootstrap.Modal(document.getElementById('modalRegistrarServico'));
+                modal.show();
+            }
+        });
+    });
+
+    // Lógica de reset do modal ao fechar (para que a próxima abertura seja um novo serviço)
+    document.getElementById('modalRegistrarServico').addEventListener('hidden.bs.modal', function() {
+        document.getElementById('form-servico-rascunho').reset();
+        produtosServico = {};
+        document.getElementById('servico-draft-id').value = '';
+        document.getElementById('servico-busca-resultados').innerHTML = '';
+        document.getElementById('btn-salvar-rascunho').innerHTML =
+            '<i class="fa-solid fa-save me-1"></i> Salvar Rascunho / Pendente';
+        document.getElementById('servico-parcelas').value = 1;
+
+        renderizarProdutosServico();
+    });
+
+    /**
+     * NOVO: Gera o orçamento formatado para o WhatsApp e abre a URL.
+     * @param {string} draftId 
+     */
+    function gerarOrcamentoWhatsapp(draftId) {
+        const servico = servicosRascunhoJS[draftId];
+
+        if (!servico) {
+            alert('Erro: Rascunho de serviço não encontrado.');
+            return;
+        }
+
+        const numeroTelefone = servico.telefone;
+        if (!numeroTelefone || numeroTelefone.length < 10) {
+            alert(
+                'Erro: O telefone do cliente não foi registrado corretamente. Edite o rascunho e inclua um número de WhatsApp válido (apenas números).'
+            );
+            return;
+        }
+
+        const nomeCliente = servico.proprietario;
+        const placa = servico.placa;
+        const anoVeiculo = servico.ano_veiculo || 'Não Informado';
+        const maoDeObra = parseFloat(servico.mao_de_obra);
+        const formaPagamento = servico.forma_pagamento;
+        const parcelas = servico.parcelas;
+        const totalGeral = parseFloat(servico.total_geral);
+        const totalSemTaxa = parseFloat(servico.total_sem_taxa);
+
+        // 1. Início da Mensagem e Saudação
+        let mensagem = `*ORÇAMENTO JZ AUTO ELÉTRICA*\n\n`;
+        mensagem += `*Cliente:* ${nomeCliente}\n`;
+        mensagem += `*Veículo:* ${anoVeiculo} (Placa: ${placa})\n`;
+        mensagem += `*Serviço:* ${servico.tipo_servico}\n`;
+        mensagem += `*Data:* ${new Date(parseInt(draftId) * 1000).toLocaleDateString('pt-BR')}\n`;
+        mensagem += `----------------------------\n`;
+
+        // 2. Itens (Produtos)
+        mensagem += `*1. PEÇAS/PRODUTOS*\n`;
+        let totalProdutos = 0;
+
+        const produtos = servico.produtos;
+        if (Object.keys(produtos).length > 0) {
+            for (const id in produtos) {
+                const item = produtos[id];
+                const subtotal = item.preco_venda * item.qtd_usada;
+                totalProdutos += subtotal;
+                mensagem +=
+                    ` - ${item.qtd_usada}x ${item.nome} (R$ ${formatarMoeda(item.preco_venda)} un.): R$ ${formatarMoeda(subtotal)}\n`;
+            }
+            mensagem += `*Subtotal Peças: R$ ${formatarMoeda(totalProdutos)}*\n\n`;
+        } else {
+            mensagem += `Nenhuma peça registrada.\n\n`;
+        }
+
+        // 3. Mão de Obra
+        mensagem += `*2. MÃO DE OBRA*\n`;
+        mensagem += ` - Valor Base: R$ ${formatarMoeda(maoDeObra)}\n\n`;
+
+        // 4. Totalização e Forma de Pagamento
+        mensagem += `*3. TOTAL GERAL*\n`;
+        mensagem += `*Total Base (Peças + M.O.): R$ ${formatarMoeda(totalSemTaxa)}*\n`;
+
+        let taxaDescricao = '';
+        let valorParcela = totalGeral;
+        if (formaPagamento === 'Cartão Crédito') {
+            const taxaPercentual = TAXAS_CREDITO[parcelas] || TAXAS_CREDITO[1];
+            taxaDescricao = `(C/ Repasse da Taxa: ${taxaPercentual.toFixed(2).replace('.', ',')}%)`;
+            valorParcela = totalGeral / parcelas;
+            mensagem += `*Total Final (Cliente):* R$ ${formatarMoeda(totalGeral)} ${taxaDescricao}\n`;
+            mensagem += `*Pagamento:* ${parcelas}x de R$ ${formatarMoeda(valorParcela)}\n`;
+        } else if (formaPagamento === 'Cartão Débito') {
+            taxaDescricao = `(C/ Repasse da Taxa: ${TAXA_DEBITO.toFixed(2).replace('.', ',')}%)`;
+            mensagem += `*Total Final (Cliente):* R$ ${formatarMoeda(totalGeral)} ${taxaDescricao}\n`;
+            mensagem += `*Pagamento:* Cartão Débito\n`;
+        } else {
+            mensagem += `*Total Final:* R$ ${formatarMoeda(totalGeral)}\n`;
+            mensagem += `*Pagamento:* ${formaPagamento}\n`;
+        }
+
+        mensagem += `----------------------------\n`;
+        mensagem += `_Orçamento válido por 7 dias. Qualquer dúvida, estamos à disposição!_`;
+
+        // Remove caracteres especiais e codifica para URL
+        const mensagemCodificada = encodeURIComponent(mensagem);
+
+        // Formata o número (removendo o DDD se houver e garantindo apenas dígitos)
+        const telefoneLimpo = numeroTelefone.replace(/\D/g, '');
+
+        // Cria o link do WhatsApp
+        const linkWhatsapp = `https://api.whatsapp.com/send?phone=55${telefoneLimpo}&text=${mensagemCodificada}`;
+
+        // Abre em uma nova aba
+        window.open(linkWhatsapp, '_blank');
+    }
+
+    // Event listener para o botão de orçamento
+    document.querySelectorAll('.btn-gerar-orcamento').forEach(button => {
+        button.addEventListener('click', function() {
+            const draftId = this.getAttribute('data-draft-id');
+            gerarOrcamentoWhatsapp(draftId);
+        });
+    });
+
+    // --------------------------------------------------------------------------------
+    // LÓGICA GERAL DE EXIBIÇÃO
+    // --------------------------------------------------------------------------------
+
+    // Função de busca e filtro da tabela de estoque
+    document.getElementById('buscaEstoque').addEventListener('keyup', function() {
+        const termo = this.value.toLowerCase();
+        const linhas = document.querySelectorAll('#tabelaEstoqueBody tr');
+
+        linhas.forEach(linha => {
+            const id = linha.cells[0].textContent.toLowerCase();
+            const nome = linha.cells[1].textContent.toLowerCase();
+
+            if (id.includes(termo) || nome.includes(termo)) {
+                linha.style.display = ''; // Mostra a linha
+            } else {
+                linha.style.display = 'none'; // Esconde a linha
+            }
+        });
+    });
+
+    // Event listener para clique na linha (abre modal de venda)
+    document.querySelectorAll('.clickable-row-venda').forEach(row => {
+        row.addEventListener('click', function(event) {
+            if (event.target.tagName === 'BUTTON' || event.target.closest('button') || event.target
+                .tagName === 'FORM' || event.target.closest('form')) {
+                return;
+            }
+
+            const modalVenda = new bootstrap.Modal(document.getElementById('modalVenda'));
+
+            document.getElementById('modalVenda').addEventListener('show.bs.modal', function(e) {
+                e.relatedTarget = row;
+            }, {
+                once: true
+            });
+
+            modalVenda.show(row);
+        });
+    });
+
+    // Event listener para botões de ação na tabela de produtos
+    document.querySelectorAll('.btn-editar').forEach(button => {
+        button.addEventListener('click', function() {
+            const id = this.getAttribute('data-id');
+            const nome = this.getAttribute('data-nome');
+            const compra = this.getAttribute('data-compra');
+            const venda = this.getAttribute('data-venda');
+            const estoque = this.getAttribute('data-estoque');
+
+            document.getElementById('edit-id').value = id;
+            document.getElementById('edit-nome').value = nome;
+            document.getElementById('edit-compra').value = compra;
+            document.getElementById('edit-venda').value = venda;
+            document.getElementById('edit-estoque').value = estoque;
+
+            const modalEditar = new bootstrap.Modal(document.getElementById('modalEditar'));
+            modalEditar.show();
+        });
+    });
+
+    document.querySelectorAll('.btn-repor').forEach(button => {
+        button.addEventListener('click', function() {
+            const id = this.getAttribute('data-id');
+            const row = this.closest('tr');
+            const nome = row.getAttribute('data-nome');
+
+            document.getElementById('repor-id').value = id;
+            document.getElementById('repor-nome').textContent = nome;
+            document.getElementById('repor-quantidade').value = 1;
+
+            const modalRepor = new bootstrap.Modal(document.getElementById('modalRepor'));
+            modalRepor.show();
+        });
+    });
+
+    // Lógica para exibir a nota de venda bem-sucedida (se houver)
+    const modalVendaSucesso = new bootstrap.Modal(document.getElementById('modalVendaSucesso'));
+    const urlParams = new URLSearchParams(window.location.search);
+
+    if (urlParams.has('venda') && urlParams.get('venda') === 'sucesso') {
+        const nota = <?= json_encode($_SESSION['nota'] ?? []) ?>;
+
+        document.getElementById('nota-cliente').textContent = nota.cliente || 'Consumidor Final';
+        document.getElementById('nota-forma-pagamento').textContent = nota.forma_pagamento;
+        document.getElementById('nota-parcelas').textContent = nota.forma_pagamento === 'Cartão Crédito' ?
+            ` (${nota.parcelas}x)` : '';
+        document.getElementById('nota-valor-pago').textContent = formatarMoeda(nota.valor_pago);
+        document.getElementById('nota-total').textContent = formatarMoeda(nota.total);
+        document.getElementById('nota-troco').textContent = formatarMoeda(nota.troco);
+
+        if (parseFloat(nota.taxa_cartao) > 0) {
+            document.getElementById('nota-taxa-card').textContent =
+                `*Custo da taxa de maquininha: R$ ${formatarMoeda(nota.taxa_cartao)}`;
+        } else {
+            document.getElementById('nota-taxa-card').textContent = '';
+        }
+
+        const ulItens = document.getElementById('nota-itens');
+        ulItens.innerHTML = '';
+        nota.itens.forEach(item => {
+            const li = document.createElement('li');
+            li.textContent = `${item.qtd}x ${item.nome} (R$ ${formatarMoeda(item.preco)} unit.)`;
+            ulItens.appendChild(li);
+        });
+
+        modalVendaSucesso.show();
+
+        <?php unset($_SESSION['nota']); ?>
+
+        urlParams.delete('venda');
+        const newUrl = window.location.pathname + (urlParams.toString() ? '?' + urlParams.toString() : '');
+        window.history.replaceState({}, document.title, newUrl);
+    }
+
+    window.onload = function() {
+        calcularTotalServico();
+        const totalProdutosOculto = document.getElementById('servico-total-produtos-oculto');
+        if (totalProdutosOculto.value === '0') {
+            document.getElementById('servico-total-produtos-oculto').value = '0,00';
+        }
+    };
+    </script>
+</body>
+
+</html>
